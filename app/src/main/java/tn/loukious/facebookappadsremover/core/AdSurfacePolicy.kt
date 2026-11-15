@@ -34,7 +34,6 @@ object AdSurfacePolicy {
         // Stories. Reels-only fetch/UI hooks remain usable independently.
         "ads.videoAdFetch" to storyReel,
         "ads.extendedBreaksFetch" to storyReel,
-        "ads.adBreakController" to storyReel,
         "ads.tapToFullscreenAdFetch" to storyReel,
         "ads.inContentVideoRender" to storyReel,
         "ads.videoHomeAdVend" to reel,

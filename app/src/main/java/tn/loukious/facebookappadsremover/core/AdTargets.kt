@@ -158,18 +158,6 @@ object AdTargets {
             }
         },
         HookTarget(
-            key = "ads.adBreakController",
-            description = "Unified ad-break controller state machine (mod: VIDEO_AD_BREAK_REQUEST/STORY_SET, X.Xoj)",
-            multi = true,
-            action = HookAction.BLOCK_NULL,
-        ) { bridge: DexKitBridge ->
-            bridge.findMethod {
-                matcher {
-                    usingStrings("AdBreakStateMachine")
-                }
-            }
-        },
-        HookTarget(
             key = "ads.adBreakStorySet",
             description = "AdBreak state machine mCurrentAdBreakStory setter (mod: VIDEO_AD_BREAK_STORY_SET, X.Xoj.A0S -> C50373OCc.A0J)",
             multi = true,

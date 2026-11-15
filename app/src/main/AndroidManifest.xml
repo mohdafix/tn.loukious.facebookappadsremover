@@ -2,8 +2,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Package visibility (Android 11+): lets the Home tab resolve Facebook's
-         PackageInfo (status card) and launcher intent (restart fallback). -->
+    <!-- Only apps signed like the module may drive the session receiver that
+         SessionBackup registers inside Facebook's process. -->
+    <permission
+        android:name="tn.loukious.facebookappadsremover.permission.SESSION_BACKUP"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="tn.loukious.facebookappadsremover.permission.SESSION_BACKUP" />
+
+    <!-- Apply changes relaunches Facebook (package visibility, API 30+). -->
     <queries>
         <package android:name="com.facebook.katana" />
         <package android:name="com.facebook.lite" />
@@ -18,7 +24,7 @@
         android:description="@string/module_description"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.App.DayNight">
+        android:theme="@style/Theme.FBAR">
 
         <meta-data
             android:name="xposeddescription"
@@ -86,12 +92,15 @@
             </intent-filter>
         </receiver>
 
-        <receiver
-            android:name=".ui.DexKitCacheReceiver"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="tn.loukious.facebookappadsremover.CACHE_UPDATED" />
-            </intent-filter>
-        </receiver>
+        <!-- Shares diagnostics reports as a file attachment. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.reports"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/report_paths" />
+        </provider>
     </application>
 </manifest>

@@ -107,30 +107,6 @@ object MethodCache {
             .putString(KEY_TARGETS, serialized)
         for ((k, v) in classes) editor.putString(KEY_CLASS_PREFIX + k, v)
         editor.apply()
-
-        // Broadcast to module UI for the "Scan DexKit" dialog
-        runCatching {
-            val jsonCache = org.json.JSONObject()
-            for ((key, list) in methods) {
-                if (list.isEmpty()) continue
-                val jsonArray = org.json.JSONArray()
-                for (m in list) {
-                    val sig = m.declaringClass.name + "#" + m.name + ":" + m.parameterTypes.joinToString(",") { it.name }
-                    jsonArray.put(sig)
-                }
-                jsonCache.put(key, jsonArray)
-            }
-            for ((k, v) in classes) {
-                jsonCache.put("class:$k", v)
-            }
-            val fbVersion = context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "Unknown"
-            val intent = android.content.Intent("tn.loukious.facebookappadsremover.CACHE_UPDATED").apply {
-                setPackage("tn.loukious.facebookappadsremover")
-                putExtra("FB_VERSION", fbVersion)
-                putExtra("CACHE_JSON", jsonCache.toString())
-            }
-            context.sendBroadcast(intent)
-        }.onFailure { L.e("FBAR.Cache", "failed to broadcast cache update", it) }
     }
 
     internal fun encodeMethods(methods: Map<String, List<Method>>): String {

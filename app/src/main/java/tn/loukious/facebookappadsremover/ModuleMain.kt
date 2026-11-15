@@ -9,7 +9,6 @@ import tn.loukious.facebookappadsremover.core.MethodCache
 import tn.loukious.facebookappadsremover.core.ProbeTargets
 import tn.loukious.facebookappadsremover.core.Settings
 import tn.loukious.facebookappadsremover.core.SessionBackup
-import tn.loukious.facebookappadsremover.core.UiBridge
 import tn.loukious.facebookappadsremover.hooks.AccountHook
 import tn.loukious.facebookappadsremover.hooks.ActivityListHook
 import tn.loukious.facebookappadsremover.hooks.AdFilterHook
@@ -39,6 +38,7 @@ import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import org.luckypray.dexkit.DexKitBridge
+import tn.loukious.facebookappadsremover.core.ProcessFilter
 import java.io.File
 import java.lang.reflect.Method
 import kotlin.concurrent.thread
@@ -70,8 +70,11 @@ class ModuleMain : XposedModule() {
         private const val APP_CLASS = "com.facebook.katana.app.FacebookApplication"
     }
 
+    private var processName: String? = null
+
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         L.module = this
+        processName = param.processName
         L.i(TAG, "Module loaded in process: ${param.processName}")
     }
 
@@ -81,20 +84,19 @@ class ModuleMain : XposedModule() {
 
     override fun onPackageReady(param: PackageReadyParam) {
         if (!param.isFirstPackage) return
-        if (param.packageName == "tn.loukious.facebookappadsremover") {
-            try {
-                val mainAct = Class.forName("tn.loukious.facebookappadsremover.ui.MainActivity", false, param.classLoader)
-                val method = mainAct.getDeclaredMethod("isXposedEnabled")
-                hook(method).intercept(object : Hooker {
-                    override fun intercept(chain: XposedInterface.Chain): Any? =
-                        java.lang.Boolean.TRUE
-                })
-            } catch (e: Exception) {}
+        if (param.packageName != FACEBOOK_PACKAGE) return
+        if (ProcessFilter.isSkipped(processName)) {
+            L.i(TAG, "Skipping background process $processName — no UI to patch")
             return
         }
-        if (param.packageName != FACEBOOK_PACKAGE) return
 
         L.i(TAG, "Facebook ready — hooking app onCreate")
+
+        // Authentication preferences live in the bootstrap dex. Observe the
+        // factory before onCreate can cache a ViewerContext; install() retries
+        // this observer later if the class is not yet available.
+        runCatching { AccountHook.installSessionSource(this, param.classLoader) }
+            .onFailure { L.w(TAG, "early account store observer failed", it) }
 
         val appClass = runCatching {
             Class.forName(APP_CLASS, false, param.classLoader)
@@ -228,16 +230,13 @@ class ModuleMain : XposedModule() {
         runCatching { SessionBackup.install(context) }
             .onFailure { L.e(TAG, "Session backup receiver failed", it) }
 
-        // Home-tab bridge: answers the "is FB alive + hooked?" ping and
-        // force-stops FB when the user hits "Restart Facebook".
-        runCatching { UiBridge.install(context) }
-            .onFailure { L.e(TAG, "Ui bridge receiver failed", it) }
-
         // The secondary dexes are injected into the app classloader's
         // dexElements some time after onCreate (dextricks async init). Retry
         // the probe until all stable classes resolve, then run discovery.
         val main = android.os.Handler(android.os.Looper.getMainLooper())
-        val delays = longArrayOf(1000, 3000, 7000, 15000, 30000)
+        // Keep probing for slow cold starts (e.g. the first launch after a
+        // Facebook update re-extracts the secondary dex); discovery runs once.
+        val delays = longArrayOf(1000, 3000, 7000, 15000, 30000, 60000, 120000, 240000)
         for (d in delays) {
             main.postDelayed({ probeAndMaybeDiscover(context) }, d)
         }

@@ -6,11 +6,18 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Binder
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.Parcel
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Base64
 import android.widget.Toast
+import androidx.core.content.pm.PackageInfoCompat
 import org.json.JSONObject
 import tn.loukious.facebookappadsremover.hooks.AccountHook
 import java.io.File
@@ -66,6 +73,25 @@ object SessionBackup {
     const val ACTION_IMPORT_DATA = "tn.loukious.facebookappadsremover.action.SESSION_IMPORT_DATA"
     const val EXTRA_DATA = "data"
 
+    /** Signature permission (declared by the module app) required to send the actions above. */
+    const val SENDER_PERMISSION = "tn.loukious.facebookappadsremover.permission.SESSION_BACKUP"
+
+    /**
+     * Ordered preparation returns an endpoint for each running Facebook
+     * process. The caller observes endpoint death before asking it to quit,
+     * then starts Facebook only after all acknowledged processes have exited.
+     */
+    const val ACTION_RESTART = FacebookRestartProtocol.ACTION_PREPARE
+
+    /**
+     * Diagnostics: collect this process's module log lines (an app may read
+     * its own uid's logcat without READ_LOGS) and send them back in
+     * [ACTION_RESULT] as [EXTRA_REPORT], so the settings screen can show the
+     * hook-discovery report without a computer.
+     */
+    const val ACTION_DIAGNOSTICS = "tn.loukious.facebookappadsremover.action.DIAGNOSTICS"
+    const val EXTRA_REPORT = "report"
+
     /**
      * Result action sent back to the module app (foreground while the buttons
      * are pressed, so its toasts actually display — FB is backgrounded and
@@ -86,22 +112,78 @@ object SessionBackup {
      * app_light_prefs/.../dbl_local_auth_<uid>    — per-account credentials
      * app_config_experiment/logged_in_user_ids    — registry of signed-in uids
      */
-    private const val AUTH_FILE = "authentication"
-    private val SESSION_PREFIXES = arrayOf("logged_in_", "dbl_local_auth_")
 
     /** Session-file search bound: FB's data dir is deep, but not that deep. */
     private const val MAX_WALK_DEPTH = 6
 
+    /** Per-request token from the module app, echoed in [ACTION_RESULT]. */
+    const val EXTRA_NONCE = "nonce"
+    private val requestNonce = ThreadLocal<String?>()
+
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
             val app = ctx.applicationContext
+            // Echoed back with the result so the module app only shows replies
+            // to requests it actually sent.
+            val nonce = intent.getStringExtra(EXTRA_NONCE)
+            fun run(name: String, work: () -> Unit) = Thread {
+                requestNonce.set(nonce)
+                work()
+            }.apply { this.name = name }.start()
             when (intent.action) {
-                ACTION_EXPORT -> Thread { exportSession(app) }.apply { name = "fbar-session-export" }.start()
-                ACTION_IMPORT -> Thread { importLatest(app) }.apply { name = "fbar-session-import" }.start()
-                ACTION_IMPORT_DATA -> Thread {
+                ACTION_EXPORT -> run("fbar-session-export") { exportSession(app) }
+                ACTION_IMPORT -> run("fbar-session-import") { importLatest(app) }
+                ACTION_DIAGNOSTICS -> run("fbar-diagnostics") { sendReport(app) }
+                ACTION_RESTART -> {
+                    // Preparation has no side effects: a delayed broadcast or
+                    // abandoned request must never kill a newly opened app.
+                    val deadline = intent.getLongExtra(FacebookRestartProtocol.EXTRA_DEADLINE, 0)
+                    val now = SystemClock.elapsedRealtime()
+                    if (!isOrderedBroadcast || nonce.isNullOrBlank() || deadline <= now ||
+                        deadline - now > FacebookRestartProtocol.TIMEOUT_MS) return
+                    val extras = getResultExtras(true)
+                    extras.putBinder(
+                        FacebookRestartProtocol.ENDPOINT_PREFIX + android.os.Process.myPid(),
+                        RestartEndpoint(app, nonce, deadline),
+                    )
+                    setResultExtras(extras)
+                }
+                ACTION_IMPORT_DATA -> run("fbar-session-import") {
                     importData(app, intent.getStringExtra(EXTRA_DATA))
-                }.apply { name = "fbar-session-import" }.start()
+                }
             }
+        }
+    }
+
+    /** A per-request capability; only the signature-authorized caller can stop us. */
+    private class RestartEndpoint(
+        private val context: Context,
+        private val nonce: String,
+        private val deadline: Long,
+    ) : Binder() {
+        private var stopRequested = false
+
+        override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+            if (code != FacebookRestartProtocol.TRANSACTION_STOP) {
+                return super.onTransact(code, data, reply, flags)
+            }
+            data.enforceInterface(FacebookRestartProtocol.DESCRIPTOR)
+            if (context.checkCallingPermission(SENDER_PERMISSION) != PackageManager.PERMISSION_GRANTED) {
+                throw SecurityException("Restart requires the module signature permission")
+            }
+            val requestedNonce = data.readString()
+            synchronized(this) {
+                if (requestedNonce != nonce || data.dataAvail() != 0 || stopRequested ||
+                    SystemClock.elapsedRealtime() >= deadline) return true
+                stopRequested = true
+            }
+            Handler(Looper.getMainLooper()).postDelayed({
+                if (SystemClock.elapsedRealtime() < deadline) {
+                    L.i(TAG, "confirmed restart requested by the module app")
+                    android.os.Process.killProcess(android.os.Process.myPid())
+                }
+            }, 200)
+            return true
         }
     }
 
@@ -112,11 +194,16 @@ object SessionBackup {
             val filter = IntentFilter(ACTION_EXPORT).apply {
                 addAction(ACTION_IMPORT)
                 addAction(ACTION_IMPORT_DATA)
+                addAction(ACTION_RESTART)
+                addAction(ACTION_DIAGNOSTICS)
             }
+            // The receiver lives in Facebook's process and can read or overwrite
+            // its session: only senders holding the module's signature
+            // permission (i.e. the module app itself) may trigger it.
             if (Build.VERSION.SDK_INT >= 33) {
-                context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                context.registerReceiver(receiver, filter, SENDER_PERMISSION, null, Context.RECEIVER_EXPORTED)
             } else {
-                context.registerReceiver(receiver, filter)
+                context.registerReceiver(receiver, filter, SENDER_PERMISSION, null)
             }
             L.i(TAG, "session backup receiver registered")
         }.onFailure { L.e(TAG, "session backup receiver registration failed", it) }
@@ -150,9 +237,9 @@ object SessionBackup {
             .put("exported_at", System.currentTimeMillis())
             .put("user_id", account.getString(AccountHook.KEY_USER_ID, null) ?: JSONObject.NULL)
             .put("username", account.getString(AccountHook.KEY_USERNAME, null) ?: JSONObject.NULL)
-            .put("auth_token", account.getString(AccountHook.KEY_AUTH_TOKEN, null) ?: JSONObject.NULL)
-            .put("cookie_json", account.getString(AccountHook.KEY_COOKIE_JSON, null) ?: JSONObject.NULL)
-            .put("cookie_http", account.getString(AccountHook.KEY_COOKIE_HTTP, null) ?: JSONObject.NULL)
+            // The captured token/cookies are not written: import never reads
+            // them, and a file in shared Downloads should not carry more
+            // credentials than the session files themselves.
             // relative-path -> base64 content; import writes each back verbatim.
             .put("files", payload)
 
@@ -210,7 +297,11 @@ object SessionBackup {
         val keys = files.keys()
         while (keys.hasNext()) {
             val rel = keys.next()
-            val target = File(dataDir, rel)
+            val target = SessionPaths.sessionTarget(dataDir, rel)
+            if (target == null) {
+                L.e(TAG, "import skip (not a session file path): $rel")
+                continue
+            }
             if (target.parentFile?.exists() != true) {
                 L.e(TAG, "import skip (no parent dir): $rel")
                 continue
@@ -248,7 +339,7 @@ object SessionBackup {
         context.dataDir.walkTopDown()
             .maxDepth(MAX_WALK_DEPTH)
             .filter {
-                it.isFile && (it.name == AUTH_FILE || SESSION_PREFIXES.any { p -> it.name.startsWith(p) })
+                it.isFile && SessionPaths.isSessionFileName(it.name)
             }
             .mapNotNull { f -> relativeTo(f, context)?.let { rel -> rel to f } }
             .toMap()
@@ -308,6 +399,51 @@ object SessionBackup {
             }
     }.getOrNull()
 
+    /** Report size cap: well under the ~1 MB binder transaction limit. */
+    private const val REPORT_MAX_CHARS = 200_000
+
+    private fun sendReport(context: Context) {
+        val report = runCatching { buildReport(context) }
+            .getOrElse { "Couldn't read the log: ${it.message}" }
+        runCatching {
+            context.sendBroadcast(
+                Intent(ACTION_RESULT)
+                    .setPackage("tn.loukious.facebookappadsremover")
+                    .putExtra(EXTRA_OK, true)
+                    .putExtra(EXTRA_REPORT, report)
+                    .putExtra(EXTRA_NONCE, requestNonce.get()),
+            )
+        }.onFailure { L.w(TAG, "diagnostics reply failed", it) }
+    }
+
+    private fun buildReport(context: Context): String {
+        val fb = runCatching {
+            val info = context.packageManager.getPackageInfo(context.packageName, 0)
+            "${info.versionName} (${PackageInfoCompat.getLongVersionCode(info)})"
+        }.getOrDefault("?")
+        val header = buildString {
+            appendLine("Facebook $fb")
+            appendLine("Module ${tn.loukious.facebookappadsremover.BuildConfig.VERSION_NAME} " +
+                "(${tn.loukious.facebookappadsremover.BuildConfig.VERSION_CODE})")
+            appendLine("Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), ${Build.MANUFACTURER} ${Build.MODEL}")
+            appendLine()
+        }
+        val process = ProcessBuilder("logcat", "-d", "-v", "time").redirectErrorStream(true).start()
+        val lines = process.inputStream.bufferedReader().useLines { seq ->
+            // Export diagnostic records only; runtime media, account and
+            // activity payloads can disclose viewing or posting history.
+            seq.mapNotNull(DiagnosticsReportSanitizer::sanitizeLine)
+                .toList()
+        }
+        process.waitFor()
+        val body = if (lines.isEmpty()) {
+            "No module log lines yet. Open Facebook for a few seconds, then try again."
+        } else {
+            lines.joinToString("\n").takeLast(REPORT_MAX_CHARS)
+        }
+        return header + body
+    }
+
     /** FB-side toast (visible only when FB is foreground) + module-app result. */
     private fun toast(context: Context, ok: Boolean, message: String) {
         android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -321,6 +457,7 @@ object SessionBackup {
                 .setPackage("tn.loukious.facebookappadsremover")
                 .putExtra(EXTRA_OK, ok)
                 .putExtra(EXTRA_MESSAGE, message)
+                .putExtra(EXTRA_NONCE, requestNonce.get())
             context.sendBroadcast(intent)
         }
     }

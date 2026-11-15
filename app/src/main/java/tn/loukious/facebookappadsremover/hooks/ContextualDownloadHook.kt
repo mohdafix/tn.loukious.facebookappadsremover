@@ -233,19 +233,79 @@ object ContextualDownloadHook {
         bridge: DexKitBridge,
         classLoader: ClassLoader,
     ): List<Method>? = runCatching {
-        // Morphe fingerprints the analytics-bearing method only to learn the
-        // action class. The actual tap handler is then selected from that class.
+        val methods = ContextualDiscoverySelection.withFallback(
+            primary = { findNativeStoryMethods(bridge, classLoader) },
+            fallback = { findLegacyStoryMethods(bridge, classLoader) },
+        )
+        check(hookStoryMethods(module, methods)) { "No story methods were hooked" }
+        L.i(TAG, "native story Save hook installed: ${methods[2].declaringClass.name}")
+        L.i(TAG, "native story Repost menu injection ready")
+        methods
+    }.onFailure { L.w(TAG, "story contextual discovery failed", it) }.getOrNull()
+
+    private fun findNativeStoryMethods(
+        bridge: DexKitBridge,
+        classLoader: ClassLoader,
+    ): List<Method> {
+        // 587 moved save_story_attempted behind a string-table lookup. Derive
+        // the Save action from the native download-icon menu row instead of
+        // treating unrelated saving analytics as the tap handler's class.
+        val icon = findDownloadIcon(bridge)
+        val listBuilder = "com.google.common.collect.ImmutableList\$Builder"
+        val builders = bridge.findMethod {
+            matcher { declaredClass(STORY_MORE_MENU) }
+        }.filter { method ->
+            listBuilder in method.paramTypeNames && method.usingFields.any {
+                it.field.declaredClassName == icon.declaredClassName &&
+                    it.field.fieldName == icon.fieldName
+            } && method.invokes.any {
+                it.isConstructor && StoryMenuSignature.accepts(it.paramTypeNames, icon.typeName)
+            }
+        }
+        check(builders.size == 1) {
+            "Expected 1 native story Save menu builder, found ${builders.size}"
+        }
+        val builderData = builders.single()
+        val menuItemCtor = builderData.invokes.filter {
+            it.isConstructor && StoryMenuSignature.accepts(it.paramTypeNames, icon.typeName)
+        }.distinctBy(MethodData::descriptor).single()
+        val actionCtors = builderData.invokes.filter { called ->
+            called.isConstructor && Context::class.java.name in called.paramTypeNames &&
+                STORY_CARD in called.paramTypeNames && called.declaredClass?.methods?.any {
+                    it.returnTypeName == "void" &&
+                        it.paramTypeNames == listOf(menuItemCtor.declaredClassName)
+                } == true
+        }.distinctBy { it.declaredClassName }
+        check(actionCtors.size == 1) {
+            "Expected 1 native story Save action, found ${actionCtors.size}"
+        }
+        val actionClass = actionCtors.single().declaredClass
+            ?: error("Save-story action class could not be resolved")
+        val actionClassName = actionClass.name
+
+        val handlers = actionClass.methods.filter {
+            it.methodName != "<init>" && it.returnTypeName == "void" &&
+                it.paramTypeNames == listOf(menuItemCtor.declaredClassName)
+        }
+        return resolveStoryMethods(builderData, handlers, actionClassName, classLoader)
+    }
+
+    private fun findLegacyStoryMethods(
+        bridge: DexKitBridge,
+        classLoader: ClassLoader,
+    ): List<Method> {
+        // Older supported builds expose the Save action through this analytics
+        // anchor. Keep their original discovery path if the native row cannot
+        // be selected or validated; do not install anything until it validates.
         val actionHits = bridge.findMethod {
             matcher { usingStrings(SAVE_STORY_ATTEMPTED) }
         }.filter { it.returnTypeName == "void" && it.paramCount == 1 }
-
         check(actionHits.size == 1) {
             "Expected 1 save-story action fingerprint, found ${actionHits.size}"
         }
         val actionClass = actionHits.single().declaredClass
             ?: error("Save-story action class could not be resolved")
         val actionClassName = actionClass.name
-
         val builders = bridge.findMethod {
             matcher { declaredClass(STORY_MORE_MENU) }
         }.filter { method ->
@@ -254,8 +314,18 @@ object ContextualDownloadHook {
         check(builders.size == 1) {
             "Expected 1 story menu builder creating $actionClassName, found ${builders.size}"
         }
-        val builderData = builders.single()
+        val handlers = actionClass.methods.filter {
+            it.methodName != "<init>" && it.returnTypeName == "void" && it.paramCount == 1
+        }
+        return resolveStoryMethods(builders.single(), handlers, actionClassName, classLoader)
+    }
 
+    private fun resolveStoryMethods(
+        builderData: MethodData,
+        handlers: List<MethodData>,
+        actionClassName: String,
+        classLoader: ClassLoader,
+    ): List<Method> {
         // Same shape Morphe patches: a non-framework virtual ()Z call.
         val capabilities = builderData.invokes.filter { called ->
             called.paramCount == 0 &&
@@ -268,9 +338,6 @@ object ContextualDownloadHook {
             "Expected 1 story save capability, found ${capabilities.size}"
         }
 
-        val handlers = actionClass.methods.filter {
-            it.methodName != "<init>" && it.returnTypeName == "void" && it.paramCount == 1
-        }
         check(handlers.size == 1) {
             "Expected 1 story tap handler on $actionClassName, found ${handlers.size}"
         }
@@ -280,11 +347,61 @@ object ContextualDownloadHook {
             capabilities.single().getMethodInstance(classLoader),
             handlers.single().getMethodInstance(classLoader),
         )
-        check(hookStoryMethods(module, methods)) { "No story methods were hooked" }
-        L.i(TAG, "native story Save hook installed: $actionClassName")
-        L.i(TAG, "native story Repost menu injection ready")
-        methods
-    }.onFailure { L.w(TAG, "story contextual discovery failed", it) }.getOrNull()
+        // Validate without logging or installing hooks so a rejected native
+        // candidate can fall back cleanly to the older analytics path.
+        resolveStoryRuntime(methods[0], methods[2])
+        return methods
+    }
+
+    private fun findDownloadIcon(bridge: DexKitBridge, enumType: String? = null): FieldData {
+        if (enumType == null) {
+            val fields = bridge.findMethod {
+                matcher { usingStrings(DOWNLOAD_ROW) }
+            }.flatMap { it.usingFields }.map { it.field }.filter { field ->
+                Modifier.isStatic(field.modifiers) && field.declaredClassName == field.typeName
+            }.distinctBy { it.descriptor }
+            check(fields.size == 1) { "Expected 1 native download icon, found ${fields.size}" }
+            return fields.single()
+        }
+
+        val strings = listOf(
+            DOWNLOAD_ROW,
+            "fds_control_download",
+            "download_video",
+            "fds_control_save_video",
+            "save_video",
+        )
+        for (str in strings) {
+            val candidate = bridge.findMethod {
+                matcher { usingStrings(str) }
+            }.asSequence()
+                .flatMap { it.usingFields.asSequence() }
+                .map { it.field }
+                .firstOrNull { field ->
+                    field.typeName == enumType && Modifier.isStatic(field.modifiers)
+                }
+            if (candidate != null) return candidate
+        }
+        val iconClass = bridge.findClass {
+            matcher { className(enumType) }
+        }.firstOrNull()
+        if (iconClass != null) {
+            val enumNames = listOf("DOWNLOAD", "ARROW_DOWN_TRAY", "DOWNLOAD_ROW", "SAVE_STORY", "SAVE")
+            for (name in enumNames) {
+                val f = iconClass.fields.firstOrNull {
+                    it.fieldName.equals(name, ignoreCase = true) &&
+                        it.typeName == enumType && Modifier.isStatic(it.modifiers)
+                }
+                if (f != null) return f
+            }
+            val match = iconClass.fields.firstOrNull {
+                it.typeName == enumType && Modifier.isStatic(it.modifiers) &&
+                    it.fieldName.contains("DOWNLOAD", ignoreCase = true)
+            }
+            if (match != null) return match
+        }
+        error("Facebook download row exposes no icon of $enumType")
+    }
 
     private fun hookStoryMethods(module: XposedInterface, methods: List<Method>): Boolean {
         if (methods.size != 3) return false
@@ -485,14 +602,39 @@ object ContextualDownloadHook {
         val anchorHits = bridge.findMethod {
             matcher { usingStrings(REEL_SIDEBAR) }
         }
-        L.i(TAG, "anchorHits: ${anchorHits.map { "${it.declaredClassName}.${it.methodName}${it.descriptor}" }}")
-        val sidebarCandidates = anchorHits.filter { method ->
-            method.invokes.any { called ->
-                called.paramTypeNames.count { it == FUNCTION1 } >= 4 &&
-                    called.paramTypeNames.firstOrNull() == FB_USER_SESSION
+        L.i(TAG, "reel discovery: ${anchorHits.size} UDDSideBarComponent string hits")
+        fun assemblyCall(method: MethodData): Boolean =
+            method.paramTypeNames.count { it == "java.util.ArrayList" } >= 2 ||
+                (method.paramTypeNames.count { it == "java.util.ArrayList" } == 2 && "java.util.List" in method.paramTypeNames)
+        fun factoryCall(called: MethodData): Boolean =
+            called.paramTypeNames.count { it == FUNCTION1 } >= 4 &&
+                called.paramTypeNames.firstOrNull() == FB_USER_SESSION &&
+                ReelFactorySignature.accepts(called.paramTypeNames)
+        fun helperCalls(method: MethodData): List<MethodData> =
+            method.invokes.filter {
+                // 587 builds buttons in a same-class helper called by render.
+                // Follow exactly one such hop, rather than widening to an
+                // unrelated factory found elsewhere in the host's dexes.
+                !it.isConstructor && it.declaredClassName == method.declaredClassName
+            }.distinctBy(MethodData::descriptor).flatMap { it.invokes }
+
+        val renderCandidates = anchorHits.filter { method ->
+            method.paramCount == 1 && !Modifier.isStatic(method.modifiers) &&
+                method.invokes.any(::assemblyCall)
+        }
+        val selectedCalls = ContextualDiscoverySelection.preferDirect(
+            renderCandidates,
+            directMatch = { it.invokes.any(::factoryCall) },
+            helperMatch = { helperCalls(it).any(::factoryCall) },
+        )
+        val sidebarCandidates = if (selectedCalls.candidates.isNotEmpty()) {
+            selectedCalls.candidates
+        } else {
+            anchorHits.filter { method ->
+                method.invokes.any(::factoryCall)
             }
         }
-        L.i(TAG, "sidebarCandidates: ${sidebarCandidates.map { "${it.declaredClassName}.${it.methodName}${it.descriptor}" }}")
+        L.i(TAG, "reel discovery: ${sidebarCandidates.size} matching sidebar builders")
         check(sidebarCandidates.isNotEmpty()) {
             "Expected at least 1 reel sidebar builder, found 0"
         }
@@ -503,10 +645,9 @@ object ContextualDownloadHook {
         L.i(TAG, "selected sidebar: ${sidebar.declaredClassName}.${sidebar.methodName}${sidebar.descriptor}")
         L.i(TAG, "sidebar invokes: ${sidebar.invokes.map { "${it.declaredClassName}.${it.methodName}${it.descriptor}" }}")
 
-        val factories = sidebar.invokes.filter { called ->
-            called.paramTypeNames.count { it == FUNCTION1 } >= 4 &&
-                called.paramTypeNames.firstOrNull() == FB_USER_SESSION
-        }.distinctBy(MethodData::descriptor)
+        val nativeButtonCalls = (sidebar.invokes +
+            if (selectedCalls.includeHelpers) helperCalls(sidebar) else emptyList()).distinctBy(MethodData::descriptor)
+        val factories = nativeButtonCalls.filter(::factoryCall).distinctBy(MethodData::descriptor)
         check(factories.isNotEmpty()) { "Expected at least 1 reel button factory, found 0" }
         val factory = factories.firstOrNull { it.isMethod && ReelFactorySignature.accepts(it.paramTypeNames) }
             ?: factories.firstOrNull { ReelFactorySignature.accepts(it.paramTypeNames) }
@@ -517,9 +658,10 @@ object ContextualDownloadHook {
         }
 
         val parameters = factory.paramTypeNames
-        val iconBaseType = parameters[5]
+        val layout = ReelFactorySignature.layout(parameters)!!
+        val iconBaseType = parameters[layout.argumentIndex(5)]
 
-        val wrapperCtors = sidebar.invokes.filter { called ->
+        val wrapperCtors = nativeButtonCalls.filter { called ->
             called.isConstructor &&
                 called.paramCount == 1 &&
                 called.declaredClass?.superClass?.name == iconBaseType
@@ -536,9 +678,11 @@ object ContextualDownloadHook {
         L.i(TAG, "componentBuilder invokes: ${componentBuilder.invokes.map { "${it.declaredClassName}.${it.methodName}${it.descriptor}" }}")
 
         val candidateInvokes = (componentBuilder.invokes + sidebar.invokes).distinctBy(MethodData::descriptor)
-        val assemblies = candidateInvokes.filter { called ->
-            called.paramTypeNames.count { it == "java.util.ArrayList" } >= 2
-        }.distinctBy(MethodData::descriptor).ifEmpty {
+        val assemblies = candidateInvokes.filter(::assemblyCall).distinctBy(MethodData::descriptor).ifEmpty {
+            candidateInvokes.filter { called ->
+                called.paramTypeNames.count { it == "java.util.ArrayList" } >= 2
+            }.distinctBy(MethodData::descriptor)
+        }.ifEmpty {
             candidateInvokes.filter { called ->
                 called.paramTypeNames.count { it == "java.util.ArrayList" || it == "java.util.List" } >= 2 ||
                     called.paramTypeNames.any { it == "java.util.AbstractCollection" || it == "java.util.Collection" }
@@ -621,42 +765,6 @@ object ContextualDownloadHook {
         methods to meta.encode()
     }.onFailure { L.w(TAG, "reel native-button discovery failed", it) }.getOrNull()
 
-    private fun findDownloadIcon(bridge: DexKitBridge, iconEnumType: String): FieldData? {
-        val strings = listOf(
-            DOWNLOAD_ROW,
-            "fds_control_download",
-            "download_video",
-            "fds_control_save_video",
-            "save_video",
-        )
-        for (str in strings) {
-            val candidate = bridge.findMethod {
-                matcher { usingStrings(str) }
-            }.asSequence()
-                .flatMap { it.usingFields.asSequence() }
-                .map { it.field }
-                .firstOrNull { field ->
-                    field.typeName == iconEnumType && Modifier.isStatic(field.modifiers)
-                }
-            if (candidate != null) return candidate
-        }
-        // Fallback: search icon enum class fields directly for a matching static enum member
-        val iconClass = bridge.findClass {
-            matcher { className(iconEnumType) }
-        }.firstOrNull() ?: return null
-        val enumNames = listOf("DOWNLOAD", "ARROW_DOWN_TRAY", "DOWNLOAD_ROW", "SAVE_STORY", "SAVE")
-        for (name in enumNames) {
-            val f = iconClass.fields.firstOrNull {
-                it.fieldName.equals(name, ignoreCase = true) &&
-                    it.typeName == iconEnumType && Modifier.isStatic(it.modifiers)
-            }
-            if (f != null) return f
-        }
-        return iconClass.fields.firstOrNull {
-            it.typeName == iconEnumType && Modifier.isStatic(it.modifiers) &&
-                it.fieldName.contains("DOWNLOAD", ignoreCase = true)
-        }
-    }
 
     @Synchronized
     private fun installReelRuntime(
@@ -897,9 +1005,8 @@ object ContextualDownloadHook {
         icon: Any,
     ): Any? = runCatching {
         val p = runtime.factory.parameterTypes
-        if (template.size != p.size ||
-            !ReelFactorySignature.accepts(p.map { it.name })
-        ) {
+        val layout = ReelFactorySignature.layout(p.map { it.name })
+        if (template.size != p.size || layout == null) {
             L.w(TAG, "reel button factory layout no longer matches the captured template (template=${template.size}, params=${p.size})")
             return null
         }
@@ -922,13 +1029,14 @@ object ContextualDownloadHook {
             }
         primaryCtor.isAccessible = true
 
-        val labelCtor = p[3].declaredConstructors.firstOrNull {
+        val labelIndex = layout.argumentIndex(3)
+        val labelCtor = p[labelIndex].declaredConstructors.firstOrNull {
             it.parameterTypes.size == 2 &&
                 it.parameterTypes[0] == String::class.java &&
                 it.parameterTypes[1] == functionType
-        } ?: p[3].declaredConstructors.firstOrNull { it.parameterTypes.size == 2 }
+        } ?: p[labelIndex].declaredConstructors.firstOrNull { it.parameterTypes.size == 2 }
             ?: run {
-                L.w(TAG, "labelCtor not found on ${p[3].name}")
+                L.w(TAG, "labelCtor not found on ${p[labelIndex].name}")
                 return null
             }
         labelCtor.isAccessible = true
@@ -948,30 +1056,31 @@ object ContextualDownloadHook {
         // Keep Facebook's real session/mode and any opaque state from a button
         // it just built for this exact reel, replacing only the values Morphe
         // explicitly supplies for its Download button.
-        val args = template.copyOf()
+        val args = layout.copyTemplate(template)
         args[2] = primaryCtor.newInstance(label, handlers[0])
-        args[3] = labelCtor.newInstance(label, handlers[1])
-        args[4] = labelCtor.newInstance(label, handlers[2])
-        args[5] = iconCtor.newInstance(icon)
-        args[6] = true
-        args[7] = false
-        args[8] = testId
-        args[9] = CAPTION
+        args[layout.argumentIndex(3)] = labelCtor.newInstance(label, handlers[1])
+        args[layout.argumentIndex(4)] = labelCtor.newInstance(label, handlers[2])
+        args[layout.argumentIndex(5)] = iconCtor.newInstance(icon)
+        args[layout.argumentIndex(6)] = true
+        args[layout.argumentIndex(7)] = false
+        args[layout.argumentIndex(8)] = testId
+        args[layout.argumentIndex(9)] = CAPTION
         // Factory parameter 10 is String. Morphe's `const/16 v50, 0x0`
         // passes a null object reference here, not integer zero.
-        args[10] = null
-        args[11] = handlers[3]
-        args[12] = handlers[4]
-        args[13] = handlers[5]
-        args[14] = handlers[6]
-        if (p[15].name == FUNCTION1) {
-            args[15] = handlers[7]
-        } else if (p[15] == Integer.TYPE || p[15] == java.lang.Integer::class.java) {
-            args[15] = 0x11
+        args[layout.argumentIndex(10)] = null
+        args[layout.argumentIndex(11)] = handlers[3]
+        args[layout.argumentIndex(12)] = handlers[4]
+        args[layout.argumentIndex(13)] = handlers[5]
+        args[layout.argumentIndex(14)] = handlers[6]
+        val slot15Index = layout.argumentIndex(15)
+        if (p[slot15Index].name == FUNCTION1) {
+            args[slot15Index] = handlers[7]
+        } else if (p[slot15Index] == Integer.TYPE || p[slot15Index] == java.lang.Integer::class.java) {
+            args[slot15Index] = 0x11
         }
-        args[16] = false
-        args[17] = true
-        args[18] = false
+        args[layout.argumentIndex(16)] = false
+        args[layout.argumentIndex(17)] = true
+        args[layout.argumentIndex(18)] = false
         // Any additional flags are deliberately left as Facebook supplied
         // them in the original button for this reel.
         when (val f = runtime.factory) {

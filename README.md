@@ -1,10 +1,12 @@
 # Facebook App Ads Remover
 
+Telegram: [Facebook Ads Remover announcements](https://t.me/LoukiousFB)
+
 An LSPosed/Xposed module for `com.facebook.katana` that removes ads using structural DexKit discovery plus guarded, version-specific fast paths.
 
-Original port target: Facebook `576.0.0.42.73`; development/device testing also covers `580.0.0.51.74` and `587.0.0.39.55`. Module `1.26` (versionCode 27). Discovery is primarily structural rather than based on hardcoded obfuscated class names, but an individual hook can still need revision after a Facebook update. Older versions (571 and below) are no longer supported.
+Original port target: Facebook `576.0.0.42.73`; development/device testing also covers `580.0.0.51.74` and `587.0.0.39.55`. Module `1.27` (versionCode 28). Discovery is primarily structural rather than based on hardcoded obfuscated class names, but an individual hook can still need revision after a Facebook update. Older versions (571 and below) are no longer supported.
 
-Version 1.26 updates account capture to follow the current login session and introduces section-based settings, Apply changes, and sanitized diagnostic reports. Existing settings are retained, while discovery caches refresh for the new module version.
+Version 1.27 adds Facebook menu customization, Material You accent colors, and a Turn off HDR option, improves auto-refresh blocking on Facebook 588, and reduces the release APK size. Existing settings are retained, while discovery caches refresh for the new module version. HDR suppression still needs verification on an HDR-capable phone.
 
 ## Features
 
@@ -26,7 +28,7 @@ Everything below is available from the module's settings app. The defaults shown
    - **Hide Stories in feed** — removes the Stories tray and its feed render.
    - **Hide AI-generated content** — filters stories Facebook marks as self-disclosed or Meta-detected AI content.
    - **Keyword filter** — hides feed stories containing any configured keyword, case-insensitively.
-   - **Block auto-refresh** *(Beta)* — blocks revisit, warm-start, foreground and forced News Feed refreshes.
+   - **Block auto-refresh** — blocks revisit, warm-start, foreground and forced News Feed refreshes.
 
 3. **Stories**
    - **View stories without marking seen** — blocks Facebook's seen-reporting controller.
@@ -35,6 +37,10 @@ Everything below is available from the module's settings app. The defaults shown
 4. **Appearance**
    - **Force dark mode** — forces Facebook's dark theme.
    - **AMOLED black mode** — converts Facebook's dark neutral backgrounds to true black while preserving text, media and intentional colored surfaces.
+   - **Turn off HDR** — keeps photos and videos at normal brightness where supported, reducing brightness jumps and preserving eye comfort mode.
+
+     Video uses decoder tone mapping or an SDR surface brightness limit where Android supports it. If both are unavailable, playback continues and Diagnostics reports that HDR may remain active. Actual HDR suppression still needs testing on an HDR-capable phone.
+   - **Material You accent** — buttons, links and highlights take the system accent colour (Android 12+ dynamic colour) instead of Facebook blue.
 
 5. **Privacy**
    - **Allow screenshots & recording** — clears `FLAG_SECURE` from Facebook activities.
@@ -149,7 +155,7 @@ The settings Activity uses Jetpack Compose and Material 3 Expressive with Androi
 
 **How a toggle reaches a hook.** Feature switches live in the framework's remote-preferences group `fbar_settings` (the LSPosed/Vector daemon database), which the module app writes through the libxposed *service* library and the hooks read inside the Facebook process through `XposedInterface.getRemotePreferences`. Plain `SharedPreferences` files in either app's storage are **not** part of that channel — the daemon never reads them. Until the service binds, feature switches render with their defaults and stay disabled. Several hooks read their toggle once at install, so changes require a Facebook restart.
 
-**Apply changes** appears on the home screen after changing a feature setting or successfully importing a session, and remains available after closing or recreating settings. It waits for participating Facebook processes to exit before reopening Facebook. If the restart cannot be confirmed, changes remain pending; open Facebook and retry, or force-stop it manually. Edits made during a restart remain pending for the next apply.
+**Restart** appears in a bottom bar on Home and feature settings pages after changing a feature setting or successfully importing a session, and remains available after closing or recreating settings. It waits for participating Facebook processes to exit before reopening Facebook. If the restart cannot be confirmed, changes remain pending; open Facebook and retry, or force-stop it manually. Edits made during a restart remain pending for the next apply.
 
 Earlier settings builds wrote to local storage in the module app; those values migrate when the service binds if the remote group is empty. Hooks also retain the Facebook-process-local `fbar_prefs` fallback until the remote group has values.
 
@@ -159,7 +165,7 @@ Open Facebook before requesting a report. **Save report** and **Share report** c
 
 ### Session export / import
 
-The **Account** section holds buttons rather than switches. *Export session* copies Facebook's live authentication/login-session files, including per-account login files and the signed-in-account registry, to `Download/FacebookAppAdsRemover` as `FBAR-Session-*.json`; separately captured tokens and cookies are not added. *Import latest* restores the newest export; *Import from file…* lets you browse to any of those JSON files, for instance one copied from another device. After a successful import, return home and tap **Apply changes**. Backups contain login credentials and should be kept private.
+The **Account** section holds buttons rather than switches. *Export session* copies Facebook's live authentication/login-session files, including per-account login files and the signed-in-account registry, to `Download/FacebookAppAdsRemover` as `FBAR-Session-*.json`; separately captured tokens and cookies are not added. *Import latest* restores the newest export; *Import from file…* lets you browse to any of those JSON files, for instance one copied from another device. After a successful import, tap **Restart** in the bottom bar. Backups contain login credentials and should be kept private.
 
 The buttons send signature-protected broadcasts into the Facebook process, where `core.SessionBackup` accesses the session files.
 

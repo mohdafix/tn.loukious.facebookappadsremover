@@ -37,10 +37,6 @@
             android:name=".ui.MainActivity"
             android:exported="true" />
 
-        <activity
-            android:name=".ui.SupportedVersionsActivity"
-            android:exported="false" />
-
         <!-- Drawer entry. Deliberately an alias rather than an intent-filter on
              the activity: ui.LauncherIcon hides the icon by disabling this
              component, which leaves MainActivity exported and startable by

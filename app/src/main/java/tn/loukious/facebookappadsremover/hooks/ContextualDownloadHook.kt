@@ -29,6 +29,7 @@ object ContextualDownloadHook {
     private const val REEL_ABSENT_PREFIX = "absent-native-v11|"
     private const val REEL_META_PREFIX = "native-v11|"
     private const val REEL_NEGATIVE_RETRY_MS = 72L * 60 * 60 * 1000
+    private const val RECENT_CALL_MS = 3000L
 
     private const val STORY_MORE_MENU =
         "com.facebook.stories.viewer.ui.buckets.regular.topbar.menu.StoryViewerMoreButtonCallback"
@@ -123,7 +124,9 @@ object ContextualDownloadHook {
         var factoryTemplate: Array<Any?>? = null,
         var injected: Boolean = false,
         val createdAt: Long = System.currentTimeMillis(),
-    )
+    ) {
+        fun isRecent(): Boolean = System.currentTimeMillis() - createdAt < RECENT_CALL_MS
+    }
 
     private val hookedStoryBuilders: MutableSet<Method> = ConcurrentHashMap.newKeySet()
     private val hookedStoryCapabilities: MutableSet<Method> = ConcurrentHashMap.newKeySet()
@@ -161,12 +164,8 @@ object ContextualDownloadHook {
         return Result(story, reel?.first, reel?.second)
     }
 
-    fun installStoryCached(module: XposedInterface, methods: List<Method>): Boolean {
-        L.i(TAG, "installStoryCached called with ${methods.size} methods: ${methods.map { it.declaringClass.name + "." + it.name }}")
-        val res = hookStoryMethods(module, methods)
-        L.i(TAG, "installStoryCached result: $res")
-        return res
-    }
+    fun installStoryCached(module: XposedInterface, methods: List<Method>): Boolean =
+        hookStoryMethods(module, methods)
 
     fun installReelsCached(
         module: XposedInterface,
@@ -174,56 +173,41 @@ object ContextualDownloadHook {
         methods: List<Method>,
         metadata: String,
     ): Boolean {
-        L.i(TAG, "installReelsCached called with ${methods.size} methods: ${methods.map { it.declaringClass.name + "." + it.name }}, meta=$metadata")
-        val meta = ReelMetadata.decode(metadata) ?: run {
-            L.w(TAG, "installReelsCached: decode failed for $metadata")
-            return false
-        }
-        if (methods.size < 2) {
-            L.w(TAG, "installReelsCached: methods.size < 2 (${methods.size})")
-            return false
-        }
+        val meta = ReelMetadata.decode(metadata) ?: return false
+        if (methods.size < 2) return false
         val builder = methods[0]
         val assembly = methods[1]
 
+        // 584 inlined the factory and marker into constructors, which the
+        // method cache cannot store: those are resolved from their class.
+        fun loadClass(name: String): Class<*>? =
+            runCatching { Class.forName(name, false, classLoader) }
+                .onFailure { L.w(TAG, "cached reel class $name no longer loads") }
+                .getOrNull()
+
         val factory: Executable = if (meta.factoryClass.isNotBlank()) {
-            val cls = runCatching { Class.forName(meta.factoryClass, false, classLoader) }.getOrNull() ?: run {
-                L.w(TAG, "installReelsCached: Class.forName failed for factory ${meta.factoryClass}")
-                return false
-            }
+            val cls = loadClass(meta.factoryClass) ?: return false
             cls.declaredConstructors.firstOrNull { ctor ->
                 ReelFactorySignature.accepts(ctor.parameterTypes.map { it.name })
-            } ?: methods.getOrNull(2) ?: run {
-                L.w(TAG, "installReelsCached: factory ctor not found on ${cls.name}")
-                return false
-            }
+            } ?: methods.getOrNull(2)
         } else {
-            methods.getOrNull(2) ?: run {
-                L.w(TAG, "installReelsCached: methods[2] not found")
-                return false
-            }
+            methods.getOrNull(2)
+        } ?: run {
+            L.w(TAG, "cached reel button factory not found")
+            return false
         }
 
         val marker: Executable = if (meta.markerClass.isNotBlank()) {
-            val cls = runCatching { Class.forName(meta.markerClass, false, classLoader) }.getOrNull() ?: run {
-                L.w(TAG, "installReelsCached: Class.forName failed for marker ${meta.markerClass}")
-                return false
-            }
-            cls.declaredConstructors.firstOrNull { it.parameterTypes.size == 1 }
-                ?: methods.lastOrNull() ?: run {
-                    L.w(TAG, "installReelsCached: marker ctor not found on ${cls.name}")
-                    return false
-                }
+            val cls = loadClass(meta.markerClass) ?: return false
+            cls.declaredConstructors.firstOrNull { it.parameterTypes.size == 1 } ?: methods.lastOrNull()
         } else {
-            methods.lastOrNull() ?: run {
-                L.w(TAG, "installReelsCached: methods.lastOrNull() not found")
-                return false
-            }
+            methods.lastOrNull()
+        } ?: run {
+            L.w(TAG, "cached reel icon marker not found")
+            return false
         }
 
-        val res = installReelRuntime(module, classLoader, builder, factory, assembly, marker, meta)
-        L.i(TAG, "installReelsCached result: $res")
-        return res
+        return installReelRuntime(module, classLoader, builder, factory, assembly, marker, meta)
     }
 
     // --------------------------------------------------------------- stories
@@ -642,8 +626,6 @@ object ContextualDownloadHook {
             ?: sidebarCandidates.firstOrNull { it.paramCount == 1 }
             ?: sidebarCandidates.first()
         check(sidebar.paramCount >= 1) { "Reel sidebar builder takes 0 params" }
-        L.i(TAG, "selected sidebar: ${sidebar.declaredClassName}.${sidebar.methodName}${sidebar.descriptor}")
-        L.i(TAG, "sidebar invokes: ${sidebar.invokes.map { "${it.declaredClassName}.${it.methodName}${it.descriptor}" }}")
 
         val nativeButtonCalls = (sidebar.invokes +
             if (selectedCalls.includeHelpers) helperCalls(sidebar) else emptyList()).distinctBy(MethodData::descriptor)
@@ -674,8 +656,6 @@ object ContextualDownloadHook {
             hit.paramCount == 1 &&
                 hit.invokes.any { called -> called.descriptor == sidebar.descriptor }
         } ?: sidebar
-        L.i(TAG, "componentBuilder: ${componentBuilder.declaredClassName}.${componentBuilder.methodName}${componentBuilder.descriptor}")
-        L.i(TAG, "componentBuilder invokes: ${componentBuilder.invokes.map { "${it.declaredClassName}.${it.methodName}${it.descriptor}" }}")
 
         val candidateInvokes = (componentBuilder.invokes + sidebar.invokes).distinctBy(MethodData::descriptor)
         val assemblies = candidateInvokes.filter(::assemblyCall).distinctBy(MethodData::descriptor).ifEmpty {
@@ -688,7 +668,6 @@ object ContextualDownloadHook {
                     called.paramTypeNames.any { it == "java.util.AbstractCollection" || it == "java.util.Collection" }
             }.distinctBy(MethodData::descriptor)
         }
-        L.i(TAG, "all assembly candidates: ${assemblies.map { "${it.declaredClassName}.${it.methodName}${it.descriptor}" }}")
         check(assemblies.isNotEmpty()) { "Expected at least 1 reel sidebar assembly call, found 0" }
         val assembly = assemblies.first()
 
@@ -701,7 +680,6 @@ object ContextualDownloadHook {
         val marker = markers.first()
 
         val icon = findDownloadIcon(bridge, iconEnumType)
-        check(icon != null) { "Facebook download row exposes no icon of $iconEnumType" }
 
         val component = componentBuilder.declaredClass ?: sidebar.declaredClass
             ?: error("Reel sidebar class could not be resolved")
@@ -765,7 +743,6 @@ object ContextualDownloadHook {
         methods to meta.encode()
     }.onFailure { L.w(TAG, "reel native-button discovery failed", it) }.getOrNull()
 
-
     @Synchronized
     private fun installReelRuntime(
         module: XposedInterface,
@@ -776,7 +753,6 @@ object ContextualDownloadHook {
         marker: Executable,
         meta: ReelMetadata,
     ): Boolean {
-        L.i(TAG, "installReelRuntime: builder=${builder.declaringClass.name}.${builder.name}, factory=$factory, assembly=${assembly.declaringClass.name}.${assembly.name}, marker=$marker")
         if (marker is Method && !Modifier.isStatic(marker.modifiers)) {
             L.w(TAG, "reel marker is no longer static")
             return false
@@ -832,20 +808,16 @@ object ContextualDownloadHook {
                 hookedReelAssemblies.add(assembly)
             }.onFailure { L.w(TAG, "reel assembly hook failed", it) }
         }
-        val success = hookedReelBuilders.contains(builder) &&
+        return hookedReelBuilders.contains(builder) &&
             hookedReelFactories.contains(factory) &&
             hookedReelAssemblies.contains(assembly)
-        L.i(TAG, "installReelRuntime result: $success (builder=${hookedReelBuilders.contains(builder)}, factory=${hookedReelFactories.contains(factory)}, assembly=${hookedReelAssemblies.contains(assembly)})")
-
-        return success
     }
 
     private object ReelBuilderHook : Hooker {
         override fun intercept(chain: XposedInterface.Chain): Any? {
-            val owner = chain.thisObject
-            L.i(TAG, "ReelBuilderHook entered: owner=${owner?.javaClass?.name}")
-            if (owner == null) return chain.proceed()
+            val owner = chain.thisObject ?: return chain.proceed()
             val previous = reelCall.get()
+            // 584 moved the scoped argument; pick the one carrying the Context.
             val scoped = chain.args.firstOrNull { arg ->
                 arg != null && runCatching {
                     reelRuntime?.contextField?.get(arg) is Context
@@ -858,20 +830,19 @@ object ContextualDownloadHook {
                 chain.proceed()
             } finally {
                 reelCall.set(previous)
-                L.i(TAG, "ReelBuilderHook exited (hasTemplate=${call.factoryTemplate != null})")
             }
         }
     }
 
     private object ReelAssemblyHook : Hooker {
         override fun intercept(chain: XposedInterface.Chain): Any? {
-            val showIcon = Settings.getBoolean(Settings.DOWNLOAD_SHOW_ICON, true)
-            if (!showIcon) return chain.proceed()
+            if (!Settings.getBoolean(Settings.DOWNLOAD_SHOW_ICON, true)) return chain.proceed()
+            // On 584 the sidebar may be assembled outside the builder call;
+            // fall back to the most recent builder call for a short window.
             val call = reelCall.get()
-                ?: lastReelCall?.takeIf { !it.injected && System.currentTimeMillis() - it.createdAt < 3000 }
-            if (call == null) return chain.proceed()
+                ?: lastReelCall?.takeIf { !it.injected && it.isRecent() }
+                ?: return chain.proceed()
             if (!call.injected) {
-                L.i(TAG, "ReelAssemblyHook: injecting native buttons")
                 runCatching { injectNativeReelButtons(chain, call) }
                     .onFailure { L.w(TAG, "native reel button injection failed", it) }
             }
@@ -883,8 +854,7 @@ object ContextualDownloadHook {
     private object ReelFactoryHook : Hooker {
         override fun intercept(chain: XposedInterface.Chain): Any? {
             val call = reelCall.get()
-                ?: lastReelCall?.takeIf { System.currentTimeMillis() - it.createdAt < 3000 }
-            L.i(TAG, "ReelFactoryHook entered: call=${call != null}, args=${chain.args.size}, hasTemplate=${call?.factoryTemplate != null}")
+                ?: lastReelCall?.takeIf { it.isRecent() }
             if (call != null && call.factoryTemplate == null) {
                 call.factoryTemplate = chain.args.toTypedArray()
             }
@@ -893,10 +863,7 @@ object ContextualDownloadHook {
     }
 
     private fun injectNativeReelButtons(chain: XposedInterface.Chain, call: ReelCall) {
-        val runtime = reelRuntime ?: run {
-            L.w(TAG, "injectNativeReelButtons: runtime is null")
-            return
-        }
+        val runtime = reelRuntime ?: return
         val factoryClass = if (runtime.factory is Constructor<*>) runtime.factory.declaringClass else (runtime.factory as Method).returnType
         val markerClass = if (runtime.marker is Constructor<*>) runtime.marker.declaringClass else (runtime.marker as Method).returnType
 
@@ -913,87 +880,58 @@ object ContextualDownloadHook {
             index != buttonEntry?.first && list.any { it != null && markerClass.isInstance(it) }
         } ?: collections.firstOrNull { it.first != buttonEntry?.first }
 
-        val buttons = buttonEntry?.second ?: run {
-            L.w(TAG, "injectNativeReelButtons: button collection not found")
+        val buttonListIndex = buttonEntry?.first ?: run {
+            L.w(TAG, "reel sidebar assembly has no button collection")
             return
         }
         val markers = markerEntry?.second
-        val buttonListIndex = buttonEntry.first
 
-        L.i(TAG, "injectNativeReelButtons: buttonIndex=$buttonListIndex (size=${buttons.size}, item=${buttons.firstOrNull()?.javaClass?.name}), markerIndex=${markerEntry?.first} (size=${markers?.size}, item=${markers?.firstOrNull()?.javaClass?.name})")
-
-        val playerObj = runtime.playerField.get(call.owner) ?: run {
-            L.w(TAG, "injectNativeReelButtons: playerField.get returned null")
-            return
-        }
-        val player = runtime.subPlayerField?.get(playerObj) ?: playerObj
-        val context = call.scoped?.let { runtime.contextField.get(it) as? Context } ?: run {
-            L.w(TAG, "injectNativeReelButtons: context is null")
-            return
-        }
+        val playerHost = runtime.playerField.get(call.owner) ?: return
+        // 584 nests VideoPlayerParams one level deeper.
+        val player = runtime.subPlayerField?.get(playerHost) ?: playerHost
+        val context = call.scoped?.let { runtime.contextField.get(it) as? Context } ?: return
         val template = call.factoryTemplate ?: run {
             L.w(TAG, "reel sidebar reached assembly before any button factory call")
             return
         }
-        val downloadIcon = runtime.iconField.get(null) ?: run {
-            L.w(TAG, "injectNativeReelButtons: downloadIcon is null")
-            return
-        }
-        val downloadButton = buildNativeButton(
-            runtime, template, context, player, ReelAction.DOWNLOAD, downloadIcon) ?: run {
-            L.w(TAG, "injectNativeReelButtons: buildNativeButton returned null")
-            return
-        }
-        val downloadMarker = runCatching {
-            if (runtime.marker is Constructor<*>) {
-                runtime.marker.newInstance(downloadIcon)
-            } else {
-                (runtime.marker as Method).invoke(null, downloadIcon)
-            }
-        }.onFailure { L.w(TAG, "downloadMarker instantiation failed", it) }.getOrNull()
 
-        try {
-            buttons.add(downloadButton)
-        } catch (e: UnsupportedOperationException) {
-            L.i(TAG, "buttons is unmodifiable, replacing with ArrayList")
-            val copy = ArrayList(buttons)
-            copy.add(downloadButton)
-            chain.args[buttonListIndex] = copy
+        /** Append one native button (and its marker, when the build has a marker list). */
+        fun append(action: ReelAction, icon: Any): Boolean {
+            val button = buildNativeButton(runtime, template, context, player, action, icon) ?: return false
+            @Suppress("UNCHECKED_CAST")
+            val buttons = chain.args[buttonListIndex] as MutableCollection<Any?>
+            try {
+                buttons.add(button)
+            } catch (e: UnsupportedOperationException) {
+                chain.args[buttonListIndex] = ArrayList(buttons).apply { add(button) }
+            }
+            if (markers != null) {
+                runCatching { newMarker(runtime, icon)?.let(markers::add) }
+                    .onFailure { L.w(TAG, "reel $action marker failed", it) }
+            }
+            return true
         }
-        if (markers != null && downloadMarker != null) {
-            runCatching { markers.add(downloadMarker) }
-        }
-        L.i(TAG, "native Download button appended to reel sidebar (buttons size now ${buttons.size})")
+
+        val downloadIcon = runtime.iconField.get(null) ?: return
+        if (!append(ReelAction.DOWNLOAD, downloadIcon)) return
+        L.i(TAG, "native Download button appended to reel sidebar")
 
         val repostIcon = enumConstant(runtime.iconField.type, REEL_REPOST_ICON_NAME)
         if (repostIcon != null) {
-            val repostButton = buildNativeButton(
-                runtime, template, context, player, ReelAction.REPOST, repostIcon)
-            val repostMarker = runCatching {
-                if (runtime.marker is Constructor<*>) {
-                    runtime.marker.newInstance(repostIcon)
-                } else {
-                    (runtime.marker as Method).invoke(null, repostIcon)
-                }
-            }.getOrNull()
-            if (repostButton != null) {
-                try {
-                    val currentButtons = chain.args.getOrNull(buttonListIndex) as? MutableCollection<Any?> ?: buttons
-                    currentButtons.add(repostButton)
-                } catch (e: Exception) {
-                    val copy = ArrayList(buttons)
-                    copy.add(repostButton)
-                    chain.args[buttonListIndex] = copy
-                }
-                if (markers != null && repostMarker != null) {
-                    runCatching { markers.add(repostMarker) }
-                }
+            if (append(ReelAction.REPOST, repostIcon)) {
                 L.i(TAG, "native Repost button appended to reel sidebar")
             }
         } else {
             L.w(TAG, "reel Repost icon $REEL_REPOST_ICON_NAME not present")
         }
         call.injected = true
+    }
+
+    /** The marker is a static method before 584 and a constructor from 584 on. */
+    private fun newMarker(runtime: ReelRuntime, icon: Any): Any? = when (val m = runtime.marker) {
+        is Constructor<*> -> m.newInstance(icon)
+        is Method -> m.invoke(null, icon)
+        else -> null
     }
 
     private fun buildNativeButton(

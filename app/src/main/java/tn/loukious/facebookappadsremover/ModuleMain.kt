@@ -601,7 +601,6 @@ class ModuleMain : XposedModule() {
                     DownloadHook.installMediaSetupCached(this, classLoader, it)
                 }.onFailure { L.e(TAG, "Media-setup hook installation failed", it) }
             }
-            L.i(TAG, "Installing contextual hooks from cache: storyState=$contextualStoryState, reelState=$contextualReelState, storyMethods=${methods[ContextualDownloadHook.STORY_CACHE_KEY]?.size}, reelMethods=${methods[ContextualDownloadHook.REEL_CACHE_KEY]?.size}")
             if (contextualStoryState != "absent") {
                 runCatching {
                     ContextualDownloadHook.installStoryCached(

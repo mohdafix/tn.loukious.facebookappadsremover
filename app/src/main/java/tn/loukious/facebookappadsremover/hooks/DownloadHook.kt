@@ -485,9 +485,14 @@ object DownloadHook {
         return false
     }
 
+    /** Repost entry points need both the contextual buttons and the Repost switch. */
+    private fun repostEnabled(): Boolean =
+        Settings.getBoolean(Settings.DOWNLOAD_SHOW_ICON, true) &&
+            Settings.getBoolean(Settings.DOWNLOAD_SHOW_REPOST, false)
+
     /** Native reel-sidebar entry point for the existing Page repost flow. */
     fun openReelRepost(context: Context?, playerHost: Any?): Boolean {
-        if (!Settings.getBoolean(Settings.DOWNLOAD_SHOW_ICON, true)) return false
+        if (!repostEnabled()) return false
         val videoId = videoIdFromPlayerParamsIn(playerHost)
         val data = (videoId?.let(::videoById)) ?: activeVideoId?.let(::videoById) ?: current ?: dataFromPlayerHost(playerHost, videoId) ?: return false
         val activity = context as? Activity ?: currentActivity ?: return false
@@ -531,7 +536,7 @@ object DownloadHook {
 
     /** Story three-dot entry point for the existing Page repost flow. */
     fun openStoryRepost(context: Context?, storyCard: Any?): Boolean {
-        if (!Settings.getBoolean(Settings.DOWNLOAD_SHOW_ICON, true)) return false
+        if (!repostEnabled()) return false
         val data = storyVideoData(storyCard) ?: return false
         val activity = context as? Activity ?: currentActivity ?: return false
         main.post { Repost.open(activity, data) }
@@ -1862,7 +1867,7 @@ object DownloadHook {
                 addView(thumb)
                 // textCol takes the remaining width so the button stays put.
                 addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                addView(repostBtn)
+                if (Settings.getBoolean(Settings.DOWNLOAD_SHOW_REPOST, false)) addView(repostBtn)
                 // Tap the card → the full link list (the "See more" dialog).
                 setOnClickListener { runCatching { openQuickDownload(activity, video) } }
             }

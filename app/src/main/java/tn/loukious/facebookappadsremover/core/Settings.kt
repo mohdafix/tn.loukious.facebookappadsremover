@@ -98,6 +98,10 @@ object Settings {
      *  stays armed when this is off; copied-link downloads still work. */
     const val DOWNLOAD_SHOW_ICON = "download.showIcon"
 
+    /** Show the "Repost to a Page" action on reels, stories and the quick
+     *  download dialog. Default FALSE: most users never repost to a Page. */
+    const val DOWNLOAD_SHOW_REPOST = "download.showRepost"
+
     /** Quick download via copied link — the clipboard trigger arm
      *  (mod: taiNhanh, `l6gJTzHczDDiahs77aMq` on setPrimaryClip, encrypted
      *  pref `app.telegram.bemai3012_taiNhanh`). Default FALSE: the mod's

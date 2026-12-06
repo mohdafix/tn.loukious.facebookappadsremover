@@ -432,7 +432,9 @@ object ContextualDownloadHook {
             storyMenuDepth.set(previous + 1)
             return try {
                 val result = chain.proceed()
-                if (Settings.getBoolean(Settings.DOWNLOAD_SHOW_ICON, true)) {
+                if (Settings.getBoolean(Settings.DOWNLOAD_SHOW_ICON, true) &&
+                    Settings.getBoolean(Settings.DOWNLOAD_SHOW_REPOST, false)
+                ) {
                     val owner = chain.thisObject
                     if (owner != null) {
                         runCatching { appendStoryRepost(chain, owner) }
@@ -916,13 +918,15 @@ object ContextualDownloadHook {
         if (!append(ReelAction.DOWNLOAD, downloadIcon)) return
         L.i(TAG, "native Download button appended to reel sidebar")
 
-        val repostIcon = enumConstant(runtime.iconField.type, REEL_REPOST_ICON_NAME)
-        if (repostIcon != null) {
-            if (append(ReelAction.REPOST, repostIcon)) {
-                L.i(TAG, "native Repost button appended to reel sidebar")
+        if (Settings.getBoolean(Settings.DOWNLOAD_SHOW_REPOST, false)) {
+            val repostIcon = enumConstant(runtime.iconField.type, REEL_REPOST_ICON_NAME)
+            if (repostIcon != null) {
+                if (append(ReelAction.REPOST, repostIcon)) {
+                    L.i(TAG, "native Repost button appended to reel sidebar")
+                }
+            } else {
+                L.w(TAG, "reel Repost icon $REEL_REPOST_ICON_NAME not present")
             }
-        } else {
-            L.w(TAG, "reel Repost icon $REEL_REPOST_ICON_NAME not present")
         }
         call.injected = true
     }

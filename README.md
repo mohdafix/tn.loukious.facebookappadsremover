@@ -4,7 +4,7 @@ Telegram: [Facebook Ads Remover announcements](https://t.me/LoukiousFB)
 
 An LSPosed/Xposed module for `com.facebook.katana` that removes ads using structural DexKit discovery plus guarded, version-specific fast paths.
 
-Original port target: Facebook `576.0.0.42.73`; development/device testing also covers `580.0.0.51.74` and `587.0.0.39.55`. Module `1.27` (versionCode 28). Discovery is primarily structural rather than based on hardcoded obfuscated class names, but an individual hook can still need revision after a Facebook update. Older versions (571 and below) are no longer supported.
+Original port target: Facebook `576.0.0.42.73`; development/device testing also covers `580.0.0.51.74` and `587.0.0.39.55`. This fork's native Reel sidebar Download button is also verified on device on Facebook 584 and 589, where Facebook rebuilt the sidebar (constructor-based button factory and marker, a callback in the factory's 16th slot, single-collection assembly, nested `VideoPlayerParams`). Module `1.27` (versionCode 28). Discovery is primarily structural rather than based on hardcoded obfuscated class names, but an individual hook can still need revision after a Facebook update. Older versions (571 and below) are no longer supported.
 
 Version 1.27 adds Facebook menu customization, Material You accent colors, and a Turn off HDR option, improves auto-refresh blocking on Facebook 588, and reduces the release APK size. Existing settings are retained, while discovery caches refresh for the new module version. HDR suppression still needs verification on an HDR-capable phone.
 
@@ -57,11 +57,13 @@ Everything below is available from the module's settings app. The defaults shown
    - **Remove link tracking** — rewrites Facebook tracking/redirect URLs to the real destination before opening them.
 
 8. **Downloader & Repost**
-   - **Download via browser** *(ON by default)* — hands media URLs to your browser instead of the built-in downloader.
+   - **Download via browser** *(OFF by default in this fork)* — hands media URLs to your browser instead of the built-in downloader.
    - **Show download buttons** *(ON)* — adds media-bound download/save actions for the Reel or Story currently open.
+   - **Show Repost buttons** *(OFF by default in this fork)* — shows the **Repost** actions below. Needs **Show download buttons** on as well.
+     - **Repost Reels** — adds a native **Repost** action to the active Reel so it can be reposted through the module's Facebook Page posting flow.
+     - **Repost Stories** — adds **Repost** to the currently open Story's three-dot menu, bound to that Story's media.
+     - **Quick download dialog** — shows a **Repost** button on each video card.
    - **Quick download from copied link** — copying an HTTP(S) link opens the quality-fetch / quick-download flow.
-   - **Repost Reels** — adds a native **Repost** action to the active Reel so it can be reposted through the module's Facebook Page posting flow.
-   - **Repost Stories** — adds **Repost** to the currently open Story's three-dot menu, bound to that Story's media.
 
 9. **Video**
    - **Resume video position** — optionally restores the last saved playback position when reopening a video; manual seeking always takes priority.

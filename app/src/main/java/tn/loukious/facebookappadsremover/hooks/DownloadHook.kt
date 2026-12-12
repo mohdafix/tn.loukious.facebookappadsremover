@@ -2319,35 +2319,59 @@ object DownloadHook {
         recordHistory(url, ext)
     }
 
-    /** MeiOkHttp.downLoadFile port: stream to Movies/FB_Download/FB_<ts>.<ext>. */
+    /**
+     * Where a downloaded file of one extension goes. MediaStore only accepts
+     * a real MIME type that matches its collection: "video/m4a" or
+     * "video/jpg" in the video collection is rejected outright, which is why
+     * Audio and Thumbnail downloads used to fail silently.
+     */
+    private data class SaveTarget(
+        val mime: String,
+        val directory: String,
+        val collection: () -> Uri,
+    )
+
+    private fun saveTarget(ext: String): SaveTarget = when (ext) {
+        "m4a" -> SaveTarget("audio/mp4", Environment.DIRECTORY_MUSIC) {
+            android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        }
+        "jpg" -> SaveTarget("image/jpeg", Environment.DIRECTORY_PICTURES) {
+            android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        }
+        else -> SaveTarget("video/mp4", Environment.DIRECTORY_MOVIES) {
+            android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        }
+    }
+
+    /** MeiOkHttp.downLoadFile port: stream to <Movies|Music|Pictures>/FB_Download/FB_<ts>.<ext>. */
     private fun downloadDirect(url: String, ext: String) {
         dlIo.execute {
             runCatching {
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
                 val name = "FB_${stamp}.$ext"
+                val target = saveTarget(ext)
                 val out: File
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val values = android.content.ContentValues().apply {
-                        put(android.provider.MediaStore.Video.Media.DISPLAY_NAME, name)
-                        put(android.provider.MediaStore.Video.Media.MIME_TYPE, "video/$ext")
-                        put(android.provider.MediaStore.Video.Media.RELATIVE_PATH,
-                            Environment.DIRECTORY_MOVIES + "/FB_Download")
+                        put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name)
+                        put(android.provider.MediaStore.MediaColumns.MIME_TYPE, target.mime)
+                        put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
+                            target.directory + "/FB_Download")
                         // Hidden from the gallery until the bytes are complete.
-                        put(android.provider.MediaStore.Video.Media.IS_PENDING, 1)
+                        put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
                     }
                     val resolver = appContext.contentResolver
-                    val uri = resolver.insert(
-                        android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                    val uri = resolver.insert(target.collection(), values)
                         ?: error("MediaStore insert failed")
                     try {
                         resolver.openOutputStream(uri)?.use { os ->
                             stream(url, os)
                         } ?: error("openOutputStream failed")
                         resolver.update(uri, android.content.ContentValues().apply {
-                            put(android.provider.MediaStore.Video.Media.IS_PENDING, 0)
+                            put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
                         }, null, null)
                     } catch (t: Throwable) {
-                        // Don't leave a 0-byte/truncated video behind.
+                        // Don't leave a 0-byte/truncated file behind.
                         runCatching { resolver.delete(uri, null, null) }
                         throw t
                     }
@@ -2355,7 +2379,7 @@ object DownloadHook {
                 } else {
                     @Suppress("DEPRECATION")
                     val dir = File(
-                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                        Environment.getExternalStoragePublicDirectory(target.directory),
                         "FB_Download",
                     )
                     dir.mkdirs()
@@ -2366,7 +2390,14 @@ object DownloadHook {
                 main.post {
                     Toast.makeText(appContext, "Saved ${out.name}", Toast.LENGTH_LONG).show()
                 }
-            }.onFailure { L.e(TAG, "direct download failed", it) }
+            }.onFailure {
+                L.e(TAG, "direct download failed", it)
+                main.post {
+                    Toast.makeText(appContext,
+                        "Download failed: ${it.message?.take(80) ?: it.javaClass.simpleName}",
+                        Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
 
